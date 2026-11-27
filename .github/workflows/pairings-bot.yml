@@ -1,0 +1,42 @@
+name: Pairings bot
+
+# Bot Telegram dei pairing RK9 (questo repo).
+# - Fuori dai giorni di torneo ogni run dura pochi secondi: risponde ai messaggi arrivati ed esce.
+# - Durante un torneo il run resta acceso (fino a ~5h35) e chiede a RK9 il round successivo ogni 20 s.
+#   Nel frattempo il cron mette in coda il run successivo (concurrency), che riparte appena questo finisce.
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write   # per salvare lo stato cifrato nel branch bot-state
+
+concurrency:
+  group: pairings-bot
+  cancel-in-progress: false
+
+jobs:
+  bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - run: pip install -r requirements.txt
+
+      - name: Run bot
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          STATE_KEY: ${{ secrets.STATE_KEY }}
+          STATE_BACKEND: git
+          EXIT_WHEN_IDLE: "true"
+          MAX_RUNTIME_MIN: "335"
+          POLL_SEC: ${{ vars.POLL_SEC || '20' }}
+        run: python bot.py
