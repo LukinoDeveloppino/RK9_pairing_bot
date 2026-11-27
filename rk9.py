@@ -136,6 +136,7 @@ def find_tournament_id(text: str) -> tuple[str, str] | None:
     while end < len(text) and not text[end].isspace():
         end += 1
     rest = (text[:start] + " " + text[end:]).strip()
+    rest = re.sub(r"^[\s\-–—:|,;]+", "", rest)  # "link - Nome Cognome" -> "Nome Cognome"
     return m.group(1), rest
 
 

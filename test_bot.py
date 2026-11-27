@@ -195,6 +195,8 @@ class ParserTest(unittest.TestCase):
                          ("LA001-jHlXupaysix7HO", "Mario Rossi [IT]"))
         self.assertEqual(f("https://rk9.gg/tournament/WCS02wi0zpmUDdrwWkd1"), ("WCS02wi0zpmUDdrwWkd1", ""))
         self.assertEqual(f("LA001-jHlXupaysix7HO")[0], "LA001-jHlXupaysix7HO")
+        self.assertEqual(f("https://www.rk9.gg/pairings/LA001-jHlXupaysix7HO - Calvin Connor")[1], "Calvin Connor")
+        self.assertEqual(f("https://www.rk9.gg/pairings/LA001-jHlXupaysix7HO\nCalvin Connor")[1], "Calvin Connor")
         self.assertIsNone(f("Maria Rossi-Bianchi"))
         self.assertIsNone(f("ciao"))
 
