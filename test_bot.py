@@ -389,6 +389,20 @@ class BotTest(unittest.TestCase):
         bot.tick()
         self.assertTrue(bot.any_hot())
 
+    def test_always_on(self):
+        bot, rk, tg, clock = make_bot(t=START.timestamp() - 30 * 86400)  # nessun torneo vicino
+        self.assertFalse(bot.stay_on())
+        bot.set_always_on("3")
+        self.assertTrue(bot.stay_on())
+        bot.set_always_on("-")   # rilancio automatico / cron: non cambia niente
+        bot.set_always_on("")
+        self.assertTrue(bot.stay_on())
+        clock.t += 3 * 86400 + 1
+        self.assertFalse(bot.stay_on())  # scaduto
+        bot.set_always_on("2")
+        bot.set_always_on("0")
+        self.assertFalse(bot.stay_on())
+
     def test_expiry(self):
         bot, rk, tg, clock = make_bot()
         self.subscribe_mario(bot, tg)

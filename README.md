@@ -53,19 +53,20 @@ Il bot è **un solo programma** che serve tutte le chat: non si crea un'istanza 
    | `TELEGRAM_BOT_TOKEN` | il token di BotFather |
    | `STATE_KEY` | una stringa casuale lunga, es. l'output di `python3 -c "import secrets; print(secrets.token_urlsafe(32))"` |
 
-3. *Actions → Pairings bot → Run workflow*. Poi riparte da solo ogni 10 minuti.
+3. *Actions → Pairings bot → Run workflow*, nel campo **giorni** per quanti giorni deve restare sempre acceso (default 3).
 4. Scrivi `/start` al bot.
 
 ### Come gira su GitHub Actions
 
-- **Fuori dai giorni di torneo** ogni run dura pochi secondi: risponde ai messaggi arrivati, resta acceso 10 minuti se qualcuno sta scrivendo, poi esce. Per questo **a volte ci mette qualche minuto a rispondere** (i cron di GitHub possono ritardare): iscriviti con un po' di anticipo.
-- **Da 3 ore prima dell'inizio a 4 giorni dopo** (la data la legge da RK9) il run resta acceso e controlla RK9 ogni 20 s. Un job dura al massimo 6 ore: a ~5h35 esce e il run successivo, già in coda, riparte in circa un minuto.
+- **Sempre acceso (a mano)**: *Run workflow* con `giorni = N`. Il bot resta in ascolto per N giorni e risponde subito, come con un webhook. Un job dura al massimo 6 ore: a ~5h35 il bot esce e **si rilancia da solo** (circa un minuto di pausa, i messaggi arrivati nel frattempo non si perdono). Con `giorni = 0` torna automatico.
+- **Durante un torneo (automatico)**: se qualcuno segue un torneo, da 3 ore prima dell'inizio a 4 giorni dopo (la data la legge da RK9) il bot resta acceso da solo, controlla RK9 ogni 20 s e si rilancia come sopra. **Al torneo non devi toccare niente**: basta essersi iscritti prima.
+- **Fuori da tutto questo** c'è solo il cron ogni 10 minuti: ogni run risponde ai messaggi arrivati, resta acceso 10 minuti se qualcuno sta scrivendo, poi esce. Quindi può metterci 10-20 minuti a rispondere.
 - **Stato**: le iscrizioni (chat id, nomi, ultimo round) stanno nel branch `bot-state`, in un file **cifrato** con `STATE_KEY`. Il branch ha un solo commit, sovrascritto a ogni salvataggio. Se cambi `STATE_KEY` il bot si ferma con un errore invece di cancellare le iscrizioni. Per ripartire da zero cancella il branch `bot-state`.
 - **Privacy**: i log delle Actions di un repo pubblico sono pubblici, quindi il bot non stampa mai nomi, chat o messaggi, solo l'id del torneo (pubblico) e dei conteggi.
 
 ### Da sapere
 
-- I termini di GitHub Actions escludono gli usi "non legati al progetto", tra cui il *serverless computing*. Un bot che gira sulle Actions sta in zona grigia. Il bot resta acceso a lungo solo nei giorni di torneo, ma tienilo presente. In alternativa puoi farlo girare su un PC o un Raspberry (vedi sotto): il codice è lo stesso.
+- I termini di GitHub Actions escludono gli usi "non legati al progetto", tra cui il *serverless computing*. Un bot che gira sulle Actions sta in zona grigia: usa il *sempre acceso* nei giorni attorno al torneo, non per mesi di fila. In alternativa puoi farlo girare su un PC o un Raspberry (vedi sotto): il codice è lo stesso.
 - GitHub disattiva i workflow schedulati dei repo pubblici dopo **60 giorni senza attività**. Prima del torneo controlla che *Pairings bot* sia ancora attivo in *Actions*: se non lo è, basta un clic su *Enable workflow* o un commit qualsiasi.
 - Telegram consegna i messaggi a **una sola istanza** del bot. Se lo lanci in locale, disattiva prima il workflow.
 

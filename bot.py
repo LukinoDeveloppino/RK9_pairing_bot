@@ -18,6 +18,7 @@ Variabili d'ambiente:
   STATE_KEY           chiave per cifrare lo stato (obbligatoria con STATE_BACKEND=git)
   POLL_SEC            ogni quanti secondi controllare il round successivo durante un torneo (default 20)
   EXIT_WHEN_IDLE      "true" = esci se non c'è un torneo in corso e nessuno sta scrivendo (GitHub Actions)
+  ALWAYS_ON_DAYS      N > 0 = modalità "sempre acceso" per N giorni (anche con EXIT_WHEN_IDLE), 0 = disattiva
   MAX_RUNTIME_MIN     esci dopo N minuti (GitHub Actions: un job dura al massimo 6 ore); 0 = mai
 
 PRIVACY: i log di GitHub Actions di un repo pubblico sono pubblici. Qui non si stampano MAI
@@ -225,6 +226,7 @@ class Bot:
         self.dirty = False
         self.last_save = -1e9
         self.stopping = False
+        self.relaunch = False  # True = a fine job il workflow deve rilanciarmi
         self.next_check: dict[str, float] = {}
         self.next_expire = 0.0
         self.roster_cache: dict[str, tuple[float, list]] = {}
@@ -276,6 +278,26 @@ class Bot:
         now = self.clock()
         return any(self.hot(t, now) for t in self.tracked())
 
+    def set_always_on(self, raw: str | None) -> None:
+        """Input 'giorni' di Run workflow: N > 0 = resta acceso N giorni, 0 = torna alla modalità
+        automatica, altro (vuoto, '-') = non cambiare (run dal cron o rilancio automatico)."""
+        raw = (raw or "").strip().replace(",", ".")
+        try:
+            days = float(raw)
+        except ValueError:
+            return
+        if days > 0:
+            self.state["always_on_until"] = self.clock() + days * 86400
+            log(f"modalità sempre acceso: {days:g} giorni")
+        else:
+            self.state.pop("always_on_until", None)
+            log("modalità sempre acceso disattivata: torno automatico")
+        self.touch()
+
+    def stay_on(self) -> bool:
+        """Resta acceso se c'è un torneo in corso o se è attiva la modalità sempre acceso."""
+        return self.clock() < self.state.get("always_on_until", 0) or self.any_hot()
+
     def remember(self, info: TournamentInfo) -> None:
         """Registra/aggiorna un torneo. I round già noti NON vengono toccati: se RK9 è più avanti
         ci pensa il polling, che così avvisa anche chi lo segue già."""
@@ -314,13 +336,14 @@ class Bot:
             while not self.stopping:
                 now_m = self.mono()
                 if self.max_runtime and now_m - t0 >= self.max_runtime:
-                    log("tempo massimo del job raggiunto: esco (il prossimo run riparte da qui)")
+                    self.relaunch = self.stay_on()
+                    log("tempo massimo del job raggiunto: esco" + (" e mi rilancio" if self.relaunch else ""))
                     break
                 try:
                     self.tick()
                 except Exception as e:  # noqa: BLE001 — un errore imprevisto non deve fermare il bot
                     log(f"[warn] errore nel controllo dei round: {type(e).__name__}: {str(e)[-160:]}")
-                hot = self.any_hot()
+                hot = self.stay_on()
                 if self.exit_when_idle and not hot and now_m >= idle_until and self.jobs.unfinished_tasks == 0:
                     log("nessun torneo in corso e nessuno che scrive: esco")
                     break
@@ -798,6 +821,7 @@ def main() -> int:
         max_runtime=float(os.getenv("MAX_RUNTIME_MIN", "").strip() or 0) * 60,
         history_clients=(RK9(), Telegram(token)),
     )
+    bot.set_always_on(os.getenv("ALWAYS_ON_DAYS"))
 
     def stop(*_):  # GitHub annulla i job con SIGINT/SIGTERM: esci dal ciclo e salva lo stato
         raise KeyboardInterrupt
@@ -807,6 +831,10 @@ def main() -> int:
         bot.run()
     except KeyboardInterrupt:
         pass
+    out = os.getenv("GITHUB_OUTPUT")
+    if out:  # su GitHub Actions: dice allo step successivo se rilanciare il workflow
+        with open(out, "a") as f:
+            f.write(f"relaunch={'true' if bot.relaunch else 'false'}\n")
     return 0
 
 

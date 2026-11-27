@@ -1,16 +1,24 @@
 name: Pairings bot
 
 # Bot Telegram dei pairing RK9 (questo repo).
-# - Fuori dai giorni di torneo ogni run dura pochi secondi: risponde ai messaggi arrivati ed esce.
-# - Durante un torneo il run resta acceso (fino a ~5h35) e chiede a RK9 il round successivo ogni 20 s.
-#   Nel frattempo il cron mette in coda il run successivo (concurrency), che riparte appena questo finisce.
+# - Run workflow (a mano): il bot resta SEMPRE ACCESO per i giorni indicati e risponde subito.
+# - Durante un torneo seguito da qualcuno resta acceso da solo (da 3 ore prima a 4 giorni dopo).
+# - Un job dura al massimo 6 ore: a ~5h35 il bot esce e, se deve restare acceso, si rilancia da solo.
+# - Il cron è solo una rete di sicurezza: fuori da tutto questo ogni run dura pochi secondi
+#   (risponde ai messaggi arrivati ed esce).
 on:
   schedule:
     - cron: "*/10 * * * *"
   workflow_dispatch:
+    inputs:
+      giorni:
+        description: "Resta sempre acceso per N giorni (0 = torna automatico)"
+        type: string
+        default: "3"
 
 permissions:
   contents: write   # per salvare lo stato cifrato nel branch bot-state
+  actions: write    # per rilanciarsi da solo
 
 concurrency:
   group: pairings-bot
@@ -32,6 +40,7 @@ jobs:
       - run: pip install -r requirements.txt
 
       - name: Run bot
+        id: bot
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           STATE_KEY: ${{ secrets.STATE_KEY }}
@@ -39,4 +48,11 @@ jobs:
           EXIT_WHEN_IDLE: "true"
           MAX_RUNTIME_MIN: "335"
           POLL_SEC: ${{ vars.POLL_SEC || '20' }}
+          ALWAYS_ON_DAYS: ${{ inputs.giorni }}   # vuoto nei run del cron, "-" nei rilanci automatici
         run: python bot.py
+
+      - name: Rilancia il bot
+        if: ${{ steps.bot.outputs.relaunch == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run pairings-bot.yml --repo "${{ github.repository }}" --ref "${{ github.ref_name }}" -f giorni=-
