@@ -180,6 +180,22 @@ class ParserTest(unittest.TestCase):
     def test_empty_round(self):
         self.assertEqual(rk9.parse_round(""), [])
 
+    def test_real_rk9_rows_star_table_and_bye(self):
+        # righe copiate da RK9 (Stuttgart 2026, Masters): tavoli con la stella e bye del top cut
+        html = (
+            '<div class="row row-cols-3 match no-gutter complete"><div id="cell-2-1-319-1" class="col-5 text-center player player1 loser "><span class="name">Kay<br> Schaarschmidt [DE]<br></span> (0-1-0) 0 pts <br></div>'
+            '<div id="cell-2-1-319-3" class="col-2 text-center "> Table<br><span class="tablenumber "> &#9733; 319 </span><br></div>'
+            '<div id="cell-2-1-319-2" class="col-5 text-center player player2 winner "><span class="name">Hendrik<br> König [DE]<br></span> (1-0-0) 3 pts <br></div></div>'
+            '<div class="row row-cols-3 match no-gutter complete"><div id="cell-2-1-1317-1" class="col-5 text-center player player1 loser "><span class="name">Margaux<br> Adam [FR]<br></span> (0-1-0) 0 pts <br></div>'
+            '<div id="cell-2-1-1317-3" class="col-2 text-center "> Table<br><span class="tablenumber "> &#9733; 1317 &#9733; </span><br></div>'
+            '<div id="cell-2-1-1317-2" class="col-5 text-center player player2 winner "><span class="name">Philipp<br> Knapp [DE]<br></span> (1-0-0) 3 pts <br></div></div>'
+            '<div class="row row-cols-3 match no-gutter complete"><div id="cell-2-15-0-1" class="col-5 text-center player player1 winner    "><span class="name">Alberto<br> Conti [IT]<br></span> (12-1-2) <br></div>'
+            '<div id="cell-2-15-0-3" class="col-2 text-center  "></div><div id="cell-2-15-0-2" class="col-5 text-center player player2     "></div></div>'
+        )
+        ms = rk9.parse_round(html)
+        self.assertEqual([m.table for m in ms], [319, 1317, 0])
+        self.assertEqual((ms[2].p1.label, ms[2].p1.result, ms[2].p2), ("Alberto Conti [IT]", "W", None))
+
     def test_names(self):
         self.assertEqual(rk9.split_name_country("Mario Rossi [it]"), ("Mario Rossi", "IT"))
         self.assertEqual(rk9.split_name_country("  Mario   Rossi (IT) "), ("Mario Rossi", "IT"))
@@ -264,15 +280,62 @@ class BotTest(unittest.TestCase):
         self.assertIn("non compare", tg.last())
         self.assertFalse(bot.subs[0]["active"])
 
-    def test_catch_up_notifies_only_latest(self):
+    def test_bye_message(self):
+        bot, rk, tg, clock = make_bot()
+        self.subscribe_mario(bot, tg)
+        rk.publish(2, 1, [(0, ("Mario", "Rossi", "IT", (1, 0, 0)), None, "1"), (4, LUIGI, ANNA, "")])
+        advance(bot, clock, 21)
+        msg = tg.last()
+        self.assertIn("Round 1", msg)
+        self.assertIn("BYE", msg)
+        self.assertIn("nessun tavolo", msg)
+        self.assertIn("vinto a tavolino", msg)
+        self.assertNotIn("Tavolo", msg)
+
+    def test_catch_up_summary_then_latest(self):
         bot, rk, tg, clock = make_bot()
         self.subscribe_mario(bot, tg)
         n = len(tg.sent)
         for r, opp in ((1, LUIGI), (2, ANNA), (3, PIERRE)):
             rk.publish(2, r, [(r, MARIO, opp, "")])
         advance(bot, clock, 21)
-        self.assertEqual(len(tg.sent), n + 1)
-        self.assertIn("Round 3", tg.last())
+        self.assertEqual(len(tg.sent), n + 2)  # un riepilogo dei round saltati + l'ultimo
+        summary, latest = tg.sent[n][1], tg.sent[n + 1][1]
+        self.assertIn("insieme al Round 3", summary)
+        self.assertIn("R1 · tav. 1 ·", summary)
+        self.assertIn("R2 · tav. 2 ·", summary)
+        self.assertIn("🆕 <b>Round 3</b>", latest)
+        advance(bot, clock, 21)
+        self.assertEqual(len(tg.sent), n + 2)  # niente doppioni
+
+    def test_top_cut_rounds_published_in_pairs_are_not_lost(self):
+        # Stuttgart 2026: su RK9 il Round 15 (con i bye) è comparso solo insieme al 16, e il 17 insieme al 18
+        bot, rk, tg, clock = make_bot()
+        self.subscribe_mario(bot, tg)
+        chat_with(bot, tg, 1, f"https://www.rk9.gg/pairings/{TID} - Luigi Verdi")
+        rk.publish(2, 1, [(1, MARIO, ANNA, "1"), (2, LUIGI, PIERRE, "2")])
+        advance(bot, clock, 21)
+
+        n = len(tg.sent)
+        rk.publish(2, 2, [(0, MARIO, None, "1"), (5, ANNA, PIERRE, "1")])  # Mario bye, Luigi fuori dal taglio
+        rk.publish(2, 3, [(7, MARIO, PIERRE, "")])
+        advance(bot, clock, 21)
+        new = [t for _, t in tg.sent[n:]]
+        self.assertEqual(len(new), 3, new)
+        self.assertIn("R2 · ✅ BYE", new[0])
+        self.assertIn("🆕 <b>Round 3</b>", new[1])
+        self.assertIn("Tavolo 7", new[1])
+        self.assertIn("Luigi Verdi</b> non compare nei pairing del <b>Round 2</b>", new[2])
+
+        n = len(tg.sent)
+        rk.publish(2, 3, [(7, MARIO, PIERRE, "2")])
+        rk.publish(2, 4, [(3, MARIO, ANNA, "2")])  # semifinale persa...
+        rk.publish(2, 5, [(1, ANNA, PIERRE, "")])  # ...e finale senza Mario, usciti insieme
+        advance(bot, clock, 4000)
+        new = [t for _, t in tg.sent[n:]]
+        self.assertEqual(len(new), 2, new)
+        self.assertIn("R4 · tav. 3 · ❌ Anna Bianchi [FR]", new[0])
+        self.assertIn("Mario Rossi</b> non compare nei pairing del <b>Round 5</b>", new[1])
 
     def test_subscribe_mid_tournament_sends_current_round(self):
         bot, rk, tg, clock = make_bot()
@@ -370,6 +433,42 @@ class BotTest(unittest.TestCase):
         rk.publish(2, 1, [(2, LUIGI, ANNA, "")])
         advance(bot, clock, 21)
         self.assertEqual(bot.subs, [])
+
+    def test_stop_lists_and_waits_for_number(self):
+        bot, rk, tg, clock = make_bot()
+        self.subscribe_mario(bot, tg)
+        chat_with(bot, tg, 1, f"https://www.rk9.gg/pairings/{TID} - Luigi Verdi")
+        chat_with(bot, tg, 1, f"https://www.rk9.gg/pairings/{TID} - Pierre Dupont")
+        chat_with(bot, tg, 1, "/stop")
+        self.assertIn("1. <b>Mario Rossi</b>", tg.last())
+        self.assertIn("2. <b>Luigi Verdi</b>", tg.last())
+        self.assertIn("3. <b>Pierre Dupont</b>", tg.last())
+        self.assertEqual(len(bot.subs), 3)  # /stop da solo non toglie nessuno
+
+        chat_with(bot, tg, 1, "Luigi Verdi")  # non è un numero: lo ricorda
+        self.assertIn("numero", tg.last())
+        chat_with(bot, tg, 1, "7")
+        self.assertIn("Numero non valido", tg.last())
+        chat_with(bot, tg, 1, "2")
+        self.assertIn("non seguo più <b>Luigi Verdi</b>", tg.last())
+        self.assertEqual([s["name"] for s in bot.subs], ["Mario Rossi", "Pierre Dupont"])
+
+        chat_with(bot, tg, 1, "1")  # finita l'attesa, un numero non toglie più nessuno
+        self.assertIn("link", tg.last())
+        self.assertEqual(len(bot.subs), 2)
+
+        chat_with(bot, tg, 1, "/stop", "/annulla", "1")
+        self.assertEqual(len(bot.subs), 2)
+        chat_with(bot, tg, 1, "/stop", "tutti")
+        self.assertEqual(bot.subs, [])
+
+    def test_stop_wait_expires(self):
+        bot, rk, tg, clock = make_bot()
+        self.subscribe_mario(bot, tg)
+        chat_with(bot, tg, 1, "/stop")
+        clock.t += 3600
+        chat_with(bot, tg, 1, "1")
+        self.assertEqual(len(bot.subs), 1)
 
     def test_bad_link_and_plain_text(self):
         bot, rk, tg, clock = make_bot()

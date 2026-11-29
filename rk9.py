@@ -146,7 +146,8 @@ _ROW_SPLIT = re.compile(r'<div class="row row-cols-3 match')
 _CELL = re.compile(r'<div id="cell-[\d-]+-([123])" class="([^"]*)">(.*?)</div>', re.S)
 _NAME = re.compile(r'<span class="name">(.*?)</span>', re.S)
 _RECORD = re.compile(r"\((\d+)-(\d+)-(\d+)\)")
-_TABLE = re.compile(r'class="tablenumber[^"]*">\s*(\d+)')
+# il numero può avere decorazioni attorno, es. "&#9733; 319" o "&#9733; 1317 &#9733;" (tavoli con la stella)
+_TABLE = re.compile(r'class="tablenumber[^"]*">(.*?)</span>', re.S)
 
 
 def _text(fragment: str) -> str:
@@ -186,7 +187,8 @@ def parse_round(html: str) -> list[Match]:
                 p2 = _player(classes, body)
             else:
                 t = _TABLE.search(body)
-                table = int(t.group(1)) if t else 0
+                num = re.search(r"\d+", _text(t.group(1))) if t else None
+                table = int(num.group()) if num else 0
         if p1 is None and p2 is not None:
             p1, p2 = p2, None
         if p1 is not None:

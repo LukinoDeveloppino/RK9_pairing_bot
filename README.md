@@ -16,7 +16,7 @@ Ti scrive **tavolo e avversario** appena escono su RK9 i pairing di ogni turno, 
 2. Mandi nome e cognome come compaiono su RK9. Se ci sono omonimi, aggiungi la nazione: `Mario Rossi [IT]`.
 3. Aspetti. A ogni nuovo turno ricevi un messaggio. Se i judge correggono i pairing ricevi **⚠️ Pairing aggiornato**. Se non compari più (taglio o drop), il bot te lo dice e smette di seguirti.
 
-Comandi: `/stato`, `/storico` (tutti i turni giocati finora), `/stop` (o `/stop 2`), `/annulla`, `/help`.
+Comandi: `/stato`, `/storico` (tutti i turni giocati finora), `/stop` (ti mostra l'elenco numerato e aspetta il numero di chi togliere, oppure `tutti`; vanno bene anche `/stop 2` e `/stop 1 3`), `/annulla`, `/help`.
 Puoi seguire anche gli amici, fino a 5 giocatori per chat.
 
 Per provarlo subito usa un torneo già finito: mandi link e nome e ricevi lo storico completo.

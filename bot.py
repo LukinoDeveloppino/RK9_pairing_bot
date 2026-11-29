@@ -30,6 +30,7 @@ import difflib
 import html
 import os
 import queue
+import re
 import signal
 import sys
 import threading
@@ -64,6 +65,7 @@ STARTUP_GRACE = 5
 SAVE_EVERY = 20
 MAX_SUBS_PER_CHAT = 5
 PENDING_TTL = 86400
+STOP_TTL = 1800              # dopo /stop aspetto il numero per 30 minuti
 HISTORY_COOLDOWN = 20
 KEEP_AFTER_END = 86400       # le iscrizioni restano 1 giorno dopo la fine (per /storico)
 
@@ -159,7 +161,7 @@ def help_text(slow_when_idle: bool) -> str:
         f"Puoi seguire anche gli amici (fino a {MAX_SUBS_PER_CHAT} giocatori).\n\n"
         "/stato – chi stai seguendo\n"
         "/storico – tutti i turni giocati finora\n"
-        "/stop – smetti di seguire tutti (<code>/stop 2</code> solo il secondo)\n"
+        "/stop – smetti di seguire qualcuno (ti mostro l'elenco e mi mandi il numero)\n"
         "/annulla – annulla l'inserimento in corso"
     )
     if slow_when_idle:
@@ -177,7 +179,10 @@ def fmt_pairing(name: str, division: str, rnd: int, m: Match, me: Player, opp: P
     }[kind]
     lines = [head, f"👤 {esc(name)}"]
     if opp is None:
-        lines.append("🍀 Nessun avversario (BYE)")
+        # su RK9 il bye è una riga senza avversario e SENZA numero di tavolo
+        lines.append("🍀 <b>BYE</b>: nessun avversario, nessun tavolo")
+        if me.result == "W":
+            lines.append("✅ Turno vinto a tavolino")
     else:
         lines.append(f"🪑 <b>Tavolo {m.table}</b>" if m.table else "🪑 Tavolo non indicato")
         cc = f" [{esc(opp.country)}]" if opp.country else ""
@@ -185,6 +190,15 @@ def fmt_pairing(name: str, division: str, rnd: int, m: Match, me: Player, opp: P
     if me.record:
         lines.append(f"📊 Il tuo record: {me.record_str}")
     return "\n".join(lines)
+
+
+def round_row(rnd: int, m: Match, me: Player, opp: Player | None) -> str:
+    """Riga di riepilogo: 'R5 · tav. 12 · ✅ Mario Rossi [IT]' oppure 'R5 · ✅ BYE'."""
+    icon = RESULT_ICON.get(me.result, "")
+    if opp is None:
+        return f"R{rnd} · {icon} BYE"
+    tav = f"tav. {m.table} · " if m.table else ""
+    return f"R{rnd} · {tav}{icon} {esc(opp.label)}"
 
 
 def close_names(name: str, candidates: list[tuple[str, str]], country: str = "", n: int = 3) -> list[str]:
@@ -222,6 +236,7 @@ class Bot:
         st.setdefault("subs", [])
         st.setdefault("tournaments", {})
         st.setdefault("pending", {})
+        st.setdefault("stop_wait", {})
         self.state = st
         self.dirty = False
         self.last_save = -1e9
@@ -322,6 +337,7 @@ class Bot:
             before = len(self.subs)
             self.state["subs"] = [s for s in self.subs if s["chat"] != chat]
             self.state["pending"].pop(str(chat), None)
+            self.state["stop_wait"].pop(str(chat), None)
             if len(self.subs) != before:
                 log(f"chat sparita/bloccata: rimosse {before - len(self.subs)} iscrizioni")
             self.touch()
@@ -400,6 +416,10 @@ class Bot:
             if now - p.get("at", 0) > PENDING_TTL:
                 del self.state["pending"][chat]
                 self.touch()
+        for chat, w in list(self.state["stop_wait"].items()):
+            if now - w.get("at", 0) > STOP_TTL:
+                del self.state["stop_wait"][chat]
+                self.touch()
 
     # ------------------------------------------------------------------ RK9
 
@@ -414,20 +434,25 @@ class Bot:
         now = self.clock()
         for pod in sorted(pods):
             ps = t["pods"].setdefault(str(pod), {"round": 0, "seen": 0, "division": ""})
-            r, latest = ps["round"], None
+            r, new = ps["round"], []
             try:
                 while r - ps["round"] < 30:
                     nxt = self.rk9.round(tid, pod, r + 1)
                     if nxt is None:
                         break
-                    r, latest = r + 1, nxt
+                    r += 1
+                    new.append((r, nxt))
             except Exception as e:  # noqa: BLE001
                 log(f"[warn] RK9 {tid} pod {pod}: {str(e)[-160:]}")
-            if latest is not None:
+            if new:
+                latest = new[-1][1]
                 ps.update(round=r, seen=now, checked=now)
                 self.touch()
-                sent = self.on_round(tid, pod, r, latest, fresh=True)
-                log(f"{tid} pod {pod}: uscito il round {r} ({len(latest)} tavoli) → {sent} messaggi")
+                # più round in un colpo solo (es. top cut caricato su RK9 a due round per volta):
+                # quelli prima dell'ultimo NON vanno persi
+                sent = self.on_round(tid, pod, r, latest, fresh=True, earlier=new[:-1])
+                also = ", insieme a " + ", ".join(f"R{x}" for x, _ in new[:-1]) if len(new) > 1 else ""
+                log(f"{tid} pod {pod}: uscito il round {r} ({len(latest)} tavoli{also}) → {sent} messaggi")
             elif ps["round"] and now - ps["seen"] < RECHECK_WINDOW and now - ps.get("checked", 0) >= RECHECK_EVERY:
                 ps["checked"] = now
                 try:
@@ -440,10 +465,17 @@ class Bot:
                     if sent:
                         log(f"{tid} pod {pod}: round {ps['round']} corretto → {sent} messaggi")
 
-    def on_round(self, tid: str, pod: int, rnd: int, matches: list[Match], fresh: bool) -> int:
-        """Avvisa chi segue il torneo. fresh=False: ricontrollo dello stesso round (solo correzioni)."""
+    def on_round(self, tid: str, pod: int, rnd: int, matches: list[Match], fresh: bool,
+                 earlier: list[tuple[int, list[Match]]] = ()) -> int:
+        """Avvisa chi segue il torneo. fresh=False: ricontrollo dello stesso round (solo correzioni).
+        earlier: round usciti nello stesso controllo prima di `rnd`, in ordine."""
         sent = 0
         for s in [s for s in self.subs if s["active"] and s["tid"] == tid and s["pod"] in (pod, None)]:
+            if earlier:
+                n, out = self.catch_up(s, tid, pod, rnd, earlier)
+                sent += n
+                if out:
+                    continue
             hit = find_player(matches, s["name"], s["country"])
             if hit:
                 m, me, opp = hit
@@ -461,15 +493,8 @@ class Bot:
                 self.touch()
             elif fresh and s["pod"] == pod:
                 if s["found"] and (s.get("last") or {}).get("round", 0) < rnd:
-                    self.send(
-                        s["chat"],
-                        f"🏁 <b>{esc(s['name'])}</b> non compare nei pairing del <b>Round {rnd}</b>"
-                        f" ({esc(s['division'] or 'divisione')}): fuori dal taglio o ritirato.\n"
-                        "Smetto di seguirlo per questo torneo. GG! /storico per il riepilogo.",
-                    )
-                    s["active"] = False
+                    self.eliminated(s, rnd)
                     sent += 1
-                    self.touch()
                 elif not s["found"] and not s.get("warned"):
                     players = [(p.name, p.country) for x in matches for p in (x.p1, x.p2) if p]
                     sugg = close_names(s["name"], players, s["country"])
@@ -484,6 +509,47 @@ class Bot:
                     sent += 1
                     self.touch()
         return sent
+
+    def catch_up(self, s: dict, tid: str, pod: int, rnd: int,
+                 earlier: list[tuple[int, list[Match]]]) -> tuple[int, bool]:
+        """Round usciti insieme al Round `rnd`: un solo messaggio di riepilogo, e se il giocatore
+        sparisce in uno di questi è fuori lì. Ritorna (messaggi inviati, True se è fuori)."""
+        rows, out_at = [], None
+        for r, matches in earlier:
+            if (s.get("last") or {}).get("round", 0) >= r:
+                continue
+            hit = find_player(matches, s["name"], s["country"])
+            if hit:
+                m, me, opp = hit
+                if s["pod"] is None:
+                    s["pod"], s["division"] = pod, self.division(tid, pod)
+                rows.append(round_row(r, m, me, opp))
+                s["last"] = {"round": r, "table": m.table, "opp": opp.label if opp else ""}
+                s["found"] = True
+                self.touch()
+            elif s["found"] and s["pod"] == pod:
+                out_at = r
+                break
+        sent = 0
+        if rows:
+            div = f" · {esc(s['division'])}" if s["division"] else ""
+            head = f"⏪ <b>Usciti su RK9 insieme al Round {rnd}</b>{div}"
+            self.send(s["chat"], "\n".join([head, f"👤 {esc(s['name'])}", *rows]))
+            sent += 1
+        if out_at is not None:
+            self.eliminated(s, out_at)
+            sent += 1
+        return sent, out_at is not None
+
+    def eliminated(self, s: dict, rnd: int) -> None:
+        self.send(
+            s["chat"],
+            f"🏁 <b>{esc(s['name'])}</b> non compare nei pairing del <b>Round {rnd}</b>"
+            f" ({esc(s['division'] or 'divisione')}): fuori dal taglio o ritirato.\n"
+            "Smetto di seguirlo per questo torneo. GG! /storico per il riepilogo.",
+        )
+        s["active"] = False
+        self.touch()
 
     def roster(self, tid: str) -> list:
         hit = self.roster_cache.get(tid)
@@ -521,6 +587,7 @@ class Bot:
                 self.cmd_stop(chat, arg.strip())
             elif cmd == "/annulla":
                 self.state["pending"].pop(str(chat), None)
+                self.state["stop_wait"].pop(str(chat), None)
                 self.touch()
                 self.send(chat, "Ok, annullato.")
             else:
@@ -529,10 +596,20 @@ class Bot:
 
         found = find_tournament_id(text)
         if found:
+            self.state["stop_wait"].pop(str(chat), None)
+            self.touch()
             tid, rest = found
             if self.choose_tournament(chat, tid) and rest:
                 self.choose_name(chat, rest)
             return
+        shown = self.stop_shown(chat)
+        if shown is not None:  # dopo /stop: aspetto il numero di chi togliere
+            if self.stop_choice(chat, text, shown):
+                return
+            if str(chat) not in self.state["pending"]:
+                self.send(chat, "Mandami il <b>numero</b> di chi non vuoi più seguire (vedi sopra), "
+                                "<code>tutti</code>, oppure /annulla.")
+                return
         if str(chat) in self.state["pending"]:
             self.choose_name(chat, text)
         else:
@@ -698,26 +775,67 @@ class Bot:
                 lines.append(f"    ultimo: Round {last['round']} · {vs}")
             else:
                 lines.append("    in attesa del primo turno")
-        lines.append("\n<code>/stop N</code> per smettere di seguirne uno, /stop per tutti.")
+        lines.append("\n/stop per smettere di seguire qualcuno.")
         self.send(chat, "\n".join(lines))
 
     def cmd_stop(self, chat: int, arg: str) -> None:
+        """/stop: elenco numerato e attesa del numero. /stop 2, /stop 1 3, /stop tutti: subito."""
         mine = [s for s in self.subs if s["chat"] == chat]
+        self.state["stop_wait"].pop(str(chat), None)
+        self.touch()
         if not mine:
             self.send(chat, "Non stai seguendo nessuno.")
             return
         if arg:
-            if not arg.isdigit() or not 1 <= int(arg) <= len(mine):
+            if not self.stop_choice(chat, arg, mine):
                 self.send(chat, f"Numero non valido: scegli tra 1 e {len(mine)} (vedi /stato).")
-                return
-            gone = [mine[int(arg) - 1]]
+            return
+        lines = ["Chi non vuoi più seguire? Mandami il <b>numero</b>:\n"]
+        for i, s in enumerate(mine, 1):
+            cc = f" [{esc(s['country'])}]" if s["country"] else ""
+            out = " · 🏁 non più in gara" if not s["active"] else ""
+            lines.append(f"{i}. <b>{esc(s['name'])}</b>{cc}{out}")
+        lines.append("\n<code>tutti</code> per toglierli tutti, /annulla per lasciare tutto com'è.")
+        # salvo chi ho mostrato e in che ordine: i numeri restano validi anche se nel frattempo cambia qualcosa
+        self.state["stop_wait"][str(chat)] = {"at": self.clock(), "subs": [[s["tid"], s["name"], s["country"]] for s in mine]}
+        self.send(chat, "\n".join(lines))
+
+    def stop_shown(self, chat: int) -> list[dict | None] | None:
+        """Le iscrizioni elencate dall'ultimo /stop, nello stesso ordine (None = non c'è più).
+        None se non sto aspettando un numero da questa chat."""
+        w = self.state["stop_wait"].get(str(chat))
+        if not w or self.clock() - w["at"] > STOP_TTL:
+            return None
+        shown: list[dict | None] = []
+        for key in w["subs"]:
+            shown.append(next((s for s in self.subs if s["chat"] == chat
+                               and [s["tid"], s["name"], s["country"]] == list(key)
+                               and not any(s is x for x in shown)), None))
+        return shown
+
+    def stop_choice(self, chat: int, text: str, shown: list[dict | None]) -> bool:
+        """Applica la scelta: 'tutti' oppure numeri ('2', '1 3', '1, 3'). False = non è una scelta."""
+        t = norm(text)
+        if t in ("tutti", "tutto", "all"):
+            gone = [s for s in shown if s]
+        elif re.fullmatch(r"\d+(?: (?:e )?\d+)*", t):
+            nums = list(dict.fromkeys(int(x) for x in t.split() if x.isdigit()))
+            if not all(1 <= n <= len(shown) for n in nums):
+                self.send(chat, f"Numero non valido: scegli tra 1 e {len(shown)}.")
+                return True  # resto in attesa
+            gone = [shown[n - 1] for n in nums if shown[n - 1]]
         else:
-            gone = mine
+            return False
+        self.state["stop_wait"].pop(str(chat), None)
         self.state["subs"] = [s for s in self.subs if not any(s is g for g in gone)]
         self.touch()
         self.persist(force=True)
-        names = ", ".join(f"<b>{esc(g['name'])}</b>" for g in gone)
-        self.send(chat, f"Ok, non seguo più {names}.")
+        if gone:
+            names = ", ".join(f"<b>{esc(g['name'])}</b>" for g in gone)
+            self.send(chat, f"Ok, non seguo più {names}.")
+        else:
+            self.send(chat, "Non lo stavo già più seguendo.")
+        return True
 
     def cmd_history(self, chat: int, arg: str) -> None:
         mine = [s for s in self.subs if s["chat"] == chat]
@@ -789,12 +907,7 @@ def history_text(rk9c, job: dict) -> str:
                 continue
             m, me, opp = hit
             last_me = me
-            icon = RESULT_ICON.get(me.result, "")
-            if opp is None:
-                rows.append(f"R{r} · {icon} BYE")
-            else:
-                tav = f"tav. {m.table} · " if m.table else ""
-                rows.append(f"R{r} · {tav}{icon} {esc(opp.label)}")
+            rows.append(round_row(r, m, me, opp))
         if last_me is None:
             continue
         while rows and rows[-1].endswith("—"):  # round dopo l'eliminazione: inutili
